@@ -1,9 +1,8 @@
-
 name: Build Dhyaan Jaap APK
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -12,42 +11,80 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Auto-select & Unzip latest Dhyaan Jaap version
+      - name: Extract latest DhyaanJaap ZIP
+        id: extract
         run: |
-          LATEST_ZIP=$(ls -1 DhyaanJaap-v*.zip 2>/dev/null | sort -V | tail -n 1)
-          if [ -z "$LATEST_ZIP" ]; then
-            LATEST_ZIP="DhyaanJaap-source.zip"
+          ZIP_FILE=$(ls -1 DhyaanJaap-v*.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$ZIP_FILE" ] && [ -f "DhyaanJaap-source.zip" ]; then
+            ZIP_FILE="DhyaanJaap-source.zip"
           fi
-          echo "Using latest source ZIP: $LATEST_ZIP"
-          unzip -o "$LATEST_ZIP" -d project
-          VERSION=$(grep 'versionName' project/app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "APP_VERSION=${VERSION:-1.0}" >> "$GITHUB_ENV"
+          if [ -z "$ZIP_FILE" ]; then
+            echo "No DhyaanJaap ZIP file found in repository root!"
+            exit 1
+          fi
+          VERSION=$(echo "$ZIP_FILE" | sed -nE 's/^DhyaanJaap-(v[0-9.]+)\.zip$/\1/p')
+          if [ -z "$VERSION" ]; then
+            VERSION="v1.0"
+          fi
+          echo "Using $ZIP_FILE ($VERSION)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          rm -rf build_src
+          mkdir -p build_src
+          unzip -q "$ZIP_FILE" -d build_src
+
+      - name: Auto-embed 2.3s Splash Video with Flute Audio
+        run: |
+          SPLASH_SRC=$(ls -1 splash_video.mp4 lv_*.mp4 2>/dev/null | head -n 1 || true)
+          if [ -n "$SPLASH_SRC" ]; then
+            echo "Found splash video: $SPLASH_SRC"
+            command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+            mkdir -p build_src/app/src/main/res/raw
+            HAS_AUDIO=$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 "$SPLASH_SRC" | head -n 1 || true)
+            if [ -n "$HAS_AUDIO" ]; then
+              ffmpeg -y -i "$SPLASH_SRC" \
+                -filter_complex "[0:v]trim=start=0:end=4.6,setpts=0.5*PTS,crop='min(iw,ih*9/16)':ih:'(iw-min(iw,ih*9/16))/2':0,scale=720:1280:flags=lanczos,format=yuv420p[v];[0:a]atrim=start=0:end=2.3,asetpts=PTS-STARTPTS,afade=t=out:st=1.95:d=0.35[a]" \
+                -map "[v]" -map "[a]" -c:v libx264 -preset fast -crf 24 -c:a aac -b:a 128k -movflags +faststart \
+                build_src/app/src/main/res/raw/splash_namaskar.mp4
+            else
+              ffmpeg -y -i "$SPLASH_SRC" \
+                -vf "trim=start=0:end=4.6,setpts=0.5*PTS,crop='min(iw,ih*9/16)':ih:'(iw-min(iw,ih*9/16))/2':0,scale=720:1280:flags=lanczos,format=yuv420p" \
+                -an -c:v libx264 -preset fast -crf 24 -movflags +faststart \
+                build_src/app/src/main/res/raw/splash_namaskar.mp4
+            fi
+            ls -lh build_src/app/src/main/res/raw/splash_namaskar.mp4
+          else
+            echo "No splash video found — building with default splash."
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
           java-version: '17'
+          distribution: 'temurin'
 
-      - name: Set up Gradle
+      - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build Dhyaan Jaap APK
-        working-directory: project
-        run: gradle assembleRelease
+      - name: Build Signed Release APK
+        working-directory: build_src
+        run: gradle assembleRelease --no-daemon
 
-      - name: Prepare Direct APK
-        run: cp project/app/build/outputs/apk/release/app-release.apk "DhyaanJaap-v${{ env.APP_VERSION }}.apk"
+      - name: Prepare Release APK
+        run: |
+          APK_OUT="DhyaanJaap-${{ steps.extract.outputs.version }}.apk"
+          cp build_src/app/build/outputs/apk/release/app-release.apk "$APK_OUT"
+          ls -lh "$APK_OUT"
 
       - name: Publish Direct APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ env.APP_VERSION }}-build-${{ github.run_number }}
-          name: Dhyaan Jaap v${{ env.APP_VERSION }} (Build ${{ github.run_number }})
-          files: DhyaanJaap-v${{ env.APP_VERSION }}.apk
+          tag_name: ${{ steps.extract.outputs.version }}
+          name: Dhyaan Jaap ${{ steps.extract.outputs.version }}
+          files: DhyaanJaap-${{ steps.extract.outputs.version }}.apk
